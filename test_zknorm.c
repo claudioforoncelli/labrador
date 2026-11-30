@@ -2,51 +2,67 @@
 #include <stdio.h>
 #include <string.h>
 #include "zknorm.h"
-#include "jlproj.h"
+#include "comkey.h"
+#include "labrador.h"
+#include "labrador_core.h"
 #include "malloc.h"
-#include "proofsystem.h"
 #include "randombytes.h"
+#include "test_proofsystem_setup.h"
+
+/*
+  Tests of zk-norm:
+    1. Bin_1 challenge: entries in {-1,0,1} with probabilities (1/4,1/2,1/4)
+    2. completeness: honest proof accepted, the new witness satisfies the
+       prover's AND the verifier's new statement, same hash; right shape
+       (+1 vector, +256 constant-term equations, +1 commitment equation)
+    3. rejection rate: average number of restarts ~ M - 1
+    4. verifier check: accepts z = 0, refuses a long z, strict bound
+    5. cheating: one coordinate of z changed (still short) -> accepted, but
+       the new statement is false (caught later by zk-agg' / LaBRADOR)
+    6. zero knowledge: z looks like D_sigma whatever the witness
+       (random small witness and zero witness give the same variance)
+    7. chaining: zk-norm output is accepted by plain LaBRADOR
+*/
 
 static int nfails = 0;
 
 #define CHECK(name, cond, ...)                                  \
   do {                                                          \
     int ok_ = !!(cond);                                         \
-    printf("  [%s] %s", ok_ ? "OK" : "FAIL", name);            \
+    printf("  [%s] %s", ok_ ? "OK" : "FAIL", name);             \
     printf(" " __VA_ARGS__);                                    \
     printf("\n");                                               \
     if (!ok_) nfails++;                                         \
   } while (0)
 
-static void set_params(zknorm_params pp)
-{
-  // r=3, t=2, s_i: 2 polys, t_ij: 2 polys, r: 4 polys, commitment rank 4
-  // sigma = 1.55*2^13, M = 3 (as in the python prototype)
-  zknorm_params_init(pp, 3, 2, 2, 2, 4, 4, 13, 13, 3.0L, 3.0L);
+/* A statement with r vectors of len polys and NO equations, and a witness
+   for it: ternary coefficients, or all zero. Only the norm bounds matter
+   for zk-norm. */
+static void bare_setup(statement st, witness wt, size_t r, size_t len,
+                       int zero){
+  size_t i;
+  uint8_t seed[16];
+
+  witness_init(wt, r, r);
+  statement_init(st, r, r);
+  for (i = 0; i < r; i++) {
+    wt->n[i] = len;
+    st->n[i] = len;
+    st->normsq[i] = len * N;        // ternary: ||s_i||^2 <= len * N
+    st->normty[i] = L2APPROX;
+  }
+  wt->s[0] = _aligned_alloc(64, r * len * sizeof(poly));
+  for (i = 1; i < r; i++) wt->s[i] = &wt->s[i - 1][len];
+  if (zero) {
+    memset(wt->s[0], 0, r * len * sizeof(poly));
+  } else {
+    randombytes(seed, 16);
+    polyvec_ternary(wt->s[0], 1, r * len, seed, 0);
+  }
+  memset(st->h, 0, 16);
 }
 
-static void test_bin1(void);
-static void test_commit(void);
-static void test_rejection_rate_and_completeness(void);
-static void test_verifier_check(void);
-static void test_z_distribution(void);
-
-int main(void)
-{
-  printf("Bin_1 challenge ...\n");
-  test_bin1();
-  printf("\nCommitment c_y = commit(y1||y2||r) ...\n");
-  test_commit();
-  printf("\nCompleteness and abort rate ...\n");
-  test_rejection_rate_and_completeness();
-  printf("\nVerifier check ...\n");
-  test_verifier_check();
-  printf("\nDistribution of z ...\n");
-  test_z_distribution();
-
-  printf("\n%s\n", nfails ? "SOME TESTS FAILED" : "ALL TESTS PASSED");
-  return nfails ? 1 : 0;
-}
+/* ------------------------------------------------------------------ */
 
 // Projecting the first unit vector returns the first column of Pi.
 static void test_bin1(void)
@@ -82,137 +98,204 @@ static void test_bin1(void)
   free(e);
 }
 
-static void test_commit(void)
+/* Tests 2, 5 and 7 on a random statement with equations. */
+static void test_complete(size_t r, size_t len, size_t ncnst, int chain)
 {
-  zknorm_params pp;
-  zknorm_ctx ctx1, ctx2, ctx3;
-  zknorm_prover_state st1, st2, st3;
-  zknorm_proof p1, p2, p3;
-  uint8_t seed[16] = {1, 2, 3};
-  uint8_t seed2[16] = {9, 9, 9};
+  size_t nn, iwtbits, pibits, owtbits, nonce = 0;
+  uint8_t seed[16];
+  polxvec sxl, *sxq;
+  statement ist, ostp, ostv, ost2p, ost2v;
+  witness iwt, owt, owt2;
+  zkn_params pp;
+  zkn_proof pi;
+  lab_params lpp;
+  lab_proof lpi;
 
-  set_params(pp);
-  zknorm_prover_state_init(st1, pp); zknorm_proof_init(p1, pp);
-  zknorm_prover_state_init(st2, pp); zknorm_proof_init(p2, pp);
-  zknorm_prover_state_init(st3, pp); zknorm_proof_init(p3, pp);
-  zknorm_ctx_init(ctx1, seed);
-  zknorm_ctx_init(ctx2, seed);
-  zknorm_ctx_init(ctx3, seed2);
+  printf("  [r=%zu len=%zu, %zu+%zu equations]\n", r, len, ncnst, ncnst);
+  randombytes(seed, 16);
+  witness_init(iwt, r, r);
+  ps_witness_set(iwt, sxl, &sxq, &nn, &iwtbits, len, seed, &nonce);
+  comkey_init(nn);
+  statement_init(ist, r, r);
+  ps_statement_set(ist, iwt, sxl, sxq, nn, ncnst, seed, &nonce);
+  CHECK("input statement verifies", verify(ist, iwt));
+  if (zkn_params_gen(pp, ist)) {
+    CHECK("parameters found", 0);
+    goto out;
+  }
 
-  zknorm_prover_commit(st1, p1, ctx1, pp);
-  zknorm_prover_commit(st2, p2, ctx2, pp);
-  zknorm_prover_commit(st3, p3, ctx3, pp);
+  // 2. completeness and shape
+  zkn_proof_init(pi, pp);
+  zkn_prove(pi, ostp, owt, ist, iwt, pp);
+  if (zkn_reduce(ostv, ist, pi, pp)) {
+    CHECK("honest proof accepted", 0);
+    statement_free(ostp); witness_free(owt); zkn_proof_free(pi);
+    goto out;
+  }
+  CHECK("honest proof accepted, both new statements hold",
+        zk_check_outputs(ostp, ostv, owt));
+  CHECK("shape: +1 vector, +256 constant-term eqs, +1 commitment eq",
+        ostv->r == ist->r + 1 &&
+        ostv->zqcnst->nsparse == ist->zqcnst->nsparse + ZKN_PROJ &&
+        ostv->rqcnst->nsparse == ist->rqcnst->nsparse &&
+        ostv->rqcnst->ncom == ist->rqcnst->ncom + 1);
 
-  CHECK("same seed -> same c_y",
-        memcmp(p1->cy, p2->cy, pp->kappa * sizeof(polz)) == 0);
-  CHECK("other seed -> other c_y",
-        memcmp(p1->cy, p3->cy, pp->kappa * sizeof(polz)) != 0);
-  CHECK("c_y is non zero", !polzvec_iszero(p1->cy, pp->kappa));
+  // 7. chaining into LaBRADOR
+  if (chain) {
+    if (lab_params_gen(lpp, &pibits, &owtbits, ostv, 0, 0, 0, 1, 1,
+                       JL_L2_SLACK)) {
+      CHECK("LaBRADOR parameters found", 0);
+    } else {
+      ldr_prove(lpi, ost2p, owt2, ostp, owt, lpp);
+      if (ldr_reduce(ost2v, ostv, lpi, lpp)) {
+        CHECK("LaBRADOR accepts the zk-norm output", 0);
+      } else {
+        CHECK("LaBRADOR accepts the zk-norm output", verify(ost2v, owt2));
+        statement_free(ost2v);
+      }
+      statement_free(ost2p); witness_free(owt2);
+      lab_proof_free(lpi); lab_params_free(lpp);
+    }
+  }
+  statement_free(ostv);
 
-  zknorm_prover_state_free(st1); zknorm_proof_free(p1);
-  zknorm_prover_state_free(st2); zknorm_proof_free(p2);
-  zknorm_prover_state_free(st3); zknorm_proof_free(p3);
+  // 5. one coordinate of z changed, still short
+  pi->z[3] += 1;
+  if (zkn_reduce(ostv, ist, pi, pp)) {
+    CHECK("changed z_3: verifier accepts (z still short)", 0);
+  } else {
+    printf("  (expected error below)\n");
+    CHECK("changed z_3: new statement is false", !verify(ostv, owt));
+    statement_free(ostv);
+  }
+  pi->z[3] -= 1;
+
+  statement_free(ostp);
+  witness_free(owt);
+  zkn_proof_free(pi);
+out:
+  free(sxq);
+  polxvec_free(sxl);
+  statement_free(ist);
+  witness_free(iwt);
+  comkey_free();
 }
 
-static void test_rejection_rate_and_completeness(void)
+/* 3. average number of restarts ~ M - 1 */
+static void test_rejection_rate(void)
 {
-  zknorm_params pp;
-  zknorm_ctx ctx;
-  zknorm_witness wt;
-  size_t k, nruns = 100, aborts, tot = 0, nacc = 0;
+  statement ist, ost;
+  witness iwt, owt;
+  zkn_params pp;
+  zkn_proof pi;
+  size_t k, nruns = 100, tot = 0;
   double avg, expect;
 
-  set_params(pp);
-  zknorm_ctx_init(ctx, NULL);
-  zknorm_witness_init(wt, pp);
-
+  bare_setup(ist, iwt, 2, 4, 0);
+  zkn_params_gen(pp, ist);
+  zkn_proof_init(pi, pp);
   for (k = 0; k < nruns; k++) {
-    zknorm_witness_sample(wt, pp, ctx, 3);
-    nacc += zknorm_run(wt, pp, ctx, &aborts);
-    tot += aborts;
+    tot += zkn_prove(pi, ost, owt, ist, iwt, pp);
+    statement_free(ost);
+    witness_free(owt);
   }
   avg = (double)tot / nruns;
-  expect = (double)(pp->capm1 * pp->capm2) - 1;
-  CHECK("all honest runs accepted", nacc == nruns, "(%zu/%zu)", nacc, nruns);
-  // two independent rejections, each accepted w.p. 1/M
-  CHECK("average aborts ~ M1*M2 - 1", fabs(avg - expect) < 3.0,
-        "(expected ~%.1f, got %.1f)", expect, avg);
-  zknorm_witness_free(wt);
+  expect = (double)pp->capm - 1;
+  CHECK("average restarts ~ M - 1", fabs(avg - expect) < 0.3,
+        "(sigma = 1.55*2^%u, M = %.2f: expected ~%.2f, got %.2f)",
+        pp->logsd, (double)pp->capm, expect, avg);
+  zkn_proof_free(pi);
+  statement_free(ist);
+  witness_free(iwt);
+  comkey_free();
 }
 
+/* 4. the verifier's norm check */
 static void test_verifier_check(void)
 {
-  zknorm_params pp;
-  zknorm_proof pi;
-  int64_t c[256];
+  statement ist, ost;
+  witness iwt;
+  zkn_params pp;
+  zkn_proof pi;
   size_t i;
   int64_t big;
 
-  set_params(pp);
-  zknorm_proof_init(pi, pp);
-  memset(c, 0, sizeof(c));
-  polzvec_fromint64vec(pi->z1, ZKNORM_NPOL, 1, c);
-  polzvec_fromint64vec(pi->z2, ZKNORM_NPOL, 1, c);
-  CHECK("accepts z = 0", zknorm_verifier_check(pi, pp));
+  bare_setup(ist, iwt, 2, 4, 0);
+  zkn_params_gen(pp, ist);
+  zkn_proof_init(pi, pp);
+  memset(pi->c, 0, pp->hp->kappa * sizeof(polz));
 
-  big = (int64_t)(pp->sd1 * 10);
-  for (i = 0; i < 256; i++) c[i] = big;
-  polzvec_fromint64vec(pi->z1, ZKNORM_NPOL, 1, c);
-  CHECK("refuses huge z1", !zknorm_verifier_check(pi, pp));
+  memset(pi->z, 0, sizeof(pi->z));
+  if (!zkn_reduce(ost, ist, pi, pp)) {
+    CHECK("accepts z = 0", 1);
+    statement_free(ost);
+  } else CHECK("accepts z = 0", 0);
 
-  memset(c, 0, sizeof(c));
-  polzvec_fromint64vec(pi->z1, ZKNORM_NPOL, 1, c);
-  for (i = 0; i < 256; i++) c[i] = big;
-  polzvec_fromint64vec(pi->z2, ZKNORM_NPOL, 1, c);
-  CHECK("refuses huge z2", !zknorm_verifier_check(pi, pp));
+  big = (int64_t)(pp->sd * 10);
+  for (i = 0; i < ZKN_PROJ; i++) pi->z[i] = big;
+  CHECK("refuses huge z", zkn_reduce(ost, ist, pi, pp) == 1);
 
-  // strict bound: one coefficient exactly at sigma*sqrt(4 lam)
-  memset(c, 0, sizeof(c));
-  c[0] = (int64_t)ceill(pp->sd1 * sqrtl(4 * ZKNORM_LAMBDA));
-  polzvec_fromint64vec(pi->z2, ZKNORM_NPOL, 1, c);
-  CHECK("refuses ||z2|| >= bound", !zknorm_verifier_check(pi, pp));
-  zknorm_proof_free(pi);
+  // strict bound: one coordinate exactly at sigma * sqrt(4 lambda)
+  memset(pi->z, 0, sizeof(pi->z));
+  pi->z[0] = (int32_t)ceill(pp->sd * sqrtl(2 * ZKN_PROJ));
+  CHECK("refuses ||z|| >= sigma*sqrt(4 lambda)", zkn_reduce(ost, ist, pi, pp) == 1);
+
+  zkn_proof_free(pi);
+  statement_free(ist);
+  witness_free(iwt);
+  comkey_free();
 }
 
-// z must look like D_sigma whatever the witness is (here: small and zero).
+/* 6. z must look like D_sigma whatever the witness is (small and zero). */
 static void test_z_distribution(void)
 {
-  zknorm_params pp;
-  zknorm_ctx ctx;
-  zknorm_witness wt;
-  zknorm_prover_state st;
-  zknorm_proof pi;
-  zknorm_challenge ch;
-  size_t k, n, tries, w;
-  long double sum;
+  statement ist, ost;
+  witness iwt, owt;
+  zkn_params pp;
+  zkn_proof pi;
+  size_t k, l, n, w;
+  long double sum, var, ratio;
   const char *label[2] = {"small witness", "zero witness"};
 
-  set_params(pp);
-  zknorm_ctx_init(ctx, NULL);
-  zknorm_witness_init(wt, pp);
-  zknorm_prover_state_init(st, pp);
-  zknorm_proof_init(pi, pp);
-
   for (w = 0; w < 2; w++) {
-    zknorm_witness_sample(wt, pp, ctx, w == 0 ? 3 : 0);
+    bare_setup(ist, iwt, 2, 4, w == 1);   // same norm bounds -> same sigma
+    zkn_params_gen(pp, ist);
+    zkn_proof_init(pi, pp);
     sum = 0;
-    n = 0;
-    tries = 0;
-    while (n < 200 && tries++ < 100000) {
-      zknorm_prover_commit(st, pi, ctx, pp);
-      zknorm_verifier_challenge(ch, pp);
-      k = zknorm_prover_response(pi, st, wt, ch, ctx, pp);
-      zknorm_challenge_free(ch);
-      if (k) continue;
-      sum += polzvec_sprodz(pi->z1, pi->z1, ZKNORM_NPOL);
-      n++;
+    n = 100;
+    for (k = 0; k < n; k++) {
+      zkn_prove(pi, ost, owt, ist, iwt, pp);
+      for (l = 0; l < ZKN_PROJ; l++)
+        sum += (long double)pi->z[l] * pi->z[l];
+      statement_free(ost);
+      witness_free(owt);
     }
-    long double var = sum / (n * ZKNORM_DIM);
-    long double ratio = var / (pp->sd1 * pp->sd1);
+    var = sum / (n * ZKN_PROJ);
+    ratio = var / (pp->sd * pp->sd);
     CHECK(label[w], fabsl(ratio - 1) < 0.05,
-          ": var(z1)/sigma1^2 = %.3Lf (%zu samples)", ratio, n);
+          ": var(z)/sigma^2 = %.3Lf (%zu proofs)", ratio, n);
+    zkn_proof_free(pi);
+    statement_free(ist);
+    witness_free(iwt);
+    comkey_free();
   }
-  zknorm_proof_free(pi);
-  zknorm_prover_state_free(st);
-  zknorm_witness_free(wt);
+}
+
+int main(void)
+{
+  printf("Bin_1 challenge ...\n");
+  test_bin1();
+  printf("\nCompleteness, cheating z, chaining into LaBRADOR ...\n");
+  test_complete(1, 8, 2, 1);
+  test_complete(3, 6, 2, 1);
+  test_complete(2, 16, 3, 0);
+  printf("\nRejection rate ...\n");
+  test_rejection_rate();
+  printf("\nVerifier check ...\n");
+  test_verifier_check();
+  printf("\nDistribution of z ...\n");
+  test_z_distribution();
+
+  printf("\n%s\n", nfails ? "SOME TESTS FAILED" : "ALL TESTS PASSED");
+  return nfails ? 1 : 0;
 }

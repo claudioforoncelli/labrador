@@ -1,6 +1,6 @@
 # zknorm dans labrador : compiler et lancer les tests
 
-Fichiers : `zknorm.h`, `zknorm.c`, `test_zknorm.c`, `Makefile` (avec la règle `test_zknorm`).
+Fichiers : `zknorm.h`, `zknorm.c`, `test_zknorm.c`, `zk_common.h`, `zk_common.c` (partie commune avec zk-agg'), `Makefile` (avec la règle `test_zknorm`).
 
 Labrador utilise des instructions **AVX-512** (`__m512i` dans `data.h`, `poly.c`, `polx.c`, `jlproj.c`...).
 Il n'y a pas de version sans AVX-512 : sur une machine sans, on compile pour une cible AVX-512 et on lance
@@ -16,7 +16,7 @@ de labrador.
 ```bash
 unzip labrador.zip
 cd labrador            # ou le dossier qui contient le Makefile
-cp /chemin/vers/zknorm.h /chemin/vers/zknorm.c /chemin/vers/test_zknorm.c .
+cp /chemin/vers/zknorm.h /chemin/vers/zknorm.c /chemin/vers/test_zknorm.c /chemin/vers/zk_common.h /chemin/vers/zk_common.c .
 cp /chemin/vers/Makefile .     # Makefile avec la règle test_zknorm
 ```
 
@@ -53,13 +53,13 @@ make -B CC=gcc CFLAGS="-std=gnu2x -O2 -march=native -fwrapv -DNDEBUG -Wno-unused
 ### 2c. sans le Makefile (une seule commande)
 
 ```bash
-gcc -std=gnu2x -O2 -march=native -fwrapv -DNDEBUG -Wno-unused-function -Wno-array-bounds test_zknorm.c zknorm.c proofsystem.c constraints.c comkey.c data.c polx.c poly.c polz.c aesctr.c randombytes.c fips202.c ntt.c jlproj.c gaussian.c rejection.c -o test_zknorm -lm && ./test_zknorm
+gcc -std=gnu2x -O2 -march=native -fwrapv -DNDEBUG -Wno-unused-function -Wno-array-bounds test_zknorm.c zknorm.c zk_common.c labrador_core.c labrador.c timing.c test_proofsystem_setup.c test_constraints_setup.c proofsystem.c constraints.c comkey.c data.c polx.c poly.c polz.c aesctr.c randombytes.c fips202.c ntt.c jlproj.c gaussian.c rejection.c -o test_zknorm -lm && ./test_zknorm
 ```
 
 ### 2d. mode debug (asserts actifs + ASan/UBSan)
 
 ```bash
-gcc -std=gnu2x -O1 -g -march=native -fwrapv -fsanitize=address,undefined -fno-sanitize=alignment -Wno-unused-function -Wno-array-bounds test_zknorm.c zknorm.c proofsystem.c constraints.c comkey.c data.c polx.c poly.c polz.c aesctr.c randombytes.c fips202.c ntt.c jlproj.c gaussian.c rejection.c -o test_zknorm_dbg -lm && ./test_zknorm_dbg
+gcc -std=gnu2x -O1 -g -march=native -fwrapv -fsanitize=address,undefined -fno-sanitize=alignment -Wno-unused-function -Wno-array-bounds test_zknorm.c zknorm.c zk_common.c labrador_core.c labrador.c timing.c test_proofsystem_setup.c test_constraints_setup.c proofsystem.c constraints.c comkey.c data.c polx.c poly.c polz.c aesctr.c randombytes.c fips202.c ntt.c jlproj.c gaussian.c rejection.c -o test_zknorm_dbg -lm && ./test_zknorm_dbg
 ```
 
 ---
@@ -97,7 +97,7 @@ sde64 -icx -- ./test_zknorm
 Ou sans le Makefile :
 
 ```bash
-gcc -std=gnu2x -O2 -march=skylake-avx512 -fwrapv -DNDEBUG -Wno-unused-function -Wno-array-bounds test_zknorm.c zknorm.c proofsystem.c constraints.c comkey.c data.c polx.c poly.c polz.c aesctr.c randombytes.c fips202.c ntt.c jlproj.c gaussian.c rejection.c -o test_zknorm -lm
+gcc -std=gnu2x -O2 -march=skylake-avx512 -fwrapv -DNDEBUG -Wno-unused-function -Wno-array-bounds test_zknorm.c zknorm.c zk_common.c labrador_core.c labrador.c timing.c test_proofsystem_setup.c test_constraints_setup.c proofsystem.c constraints.c comkey.c data.c polx.c poly.c polz.c aesctr.c randombytes.c fips202.c ntt.c jlproj.c gaussian.c rejection.c -o test_zknorm -lm
 ```
 
 Avec clang, remplacer `CC=gcc` par `CC=clang` (ou ne pas mettre `CC=`) et garder `-march=skylake-avx512`.
@@ -118,9 +118,19 @@ sde64 -skx -- ./test_zknorm
 Bin_1 challenge ...
   [OK] entries in {-1,0,1}
   [OK] probas ~ (1/4,1/2,1/4)
+
+Completeness, cheating z, chaining into LaBRADOR ...
+  [OK] honest proof accepted, both new statements hold
+  [OK] shape: +1 vector, +256 constant-term eqs, +1 commitment eq
+  [OK] LaBRADOR accepts the zk-norm output
+  (expected error below)
+  [OK] changed z_3: new statement is false
 ...
 ALL TESTS PASSED
 ```
+
+Les lignes `ERROR in verify(): check of Zq constraints failed` sont normales :
+elles viennent du test où l'on modifie z exprès.
 
 Le programme renvoie 0 si tout passe, 1 sinon.
 

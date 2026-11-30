@@ -2,129 +2,97 @@
 #define ZKNORM_H
 
 /*
- * Approximate Norm-Check ZK-RoK  Pi_zk-norm  (from R to R_relaxed).
- *
- *   Prover                                   Verifier
- *   w = (s, t)                               x = (c, F, F', beta)
- *   y1 <- D_sigma1^{2 lam1}, y2 <- D_sigma2^{2 lam2}, r <- U_eta^{n_r}
- *   c_y = Com(ck_B, (y1 || y2 || r))  ---------------------->
- *                                     <-----  (Pi_i)_i, (Pi'_ij)_ij   Bin_1
- *   z1 = sum_i Pi_i s_i + y1
- *   z2 = sum_ij Pi'_ij t_ij + y2
- *   abort if Rej(z_i, z_i - y_i, sigma_i, rho) = 1
- *                                     ---------- z ---------->
- *                                         ||z_i||_2 < sigma_i sqrt(4 lam_i) ?
- *
- * Mapping to the library:
- *   - 2*lam = 256 = size of the labrador JL projection, hence lam1 = lam2 = 128
- *     and y1, y2, z1, z2 are vectors of 256 coefficients = 256/N polz.
- *   - Pi_1|...|Pi_r (and Pi'_ij) are the Bin_1 matrices of jl_sample_mat; the
- *     sum  sum_i Pi_i s_i  is a single jl_project of the concatenation
- *     (s_1 || ... || s_r).
- *   - Gaussians: polzvec_gaussian, rejection: is_rejected_std0, norms: polzvec_norm.
- *   - Com(ck_B, .) is commit() of proofsystem.c (comkey based, as in lnp.c).
- *
- * Not covered here: opening / checking of c_y and the relation (c, F, F').
- */
+  =============================================================================
+  zknorm.h -- zk-norm (Pi_zk-norm), the zero-knowledge norm check
+  Faonio-Tong, ePrint 2026/1822, Fig. 8 and Eq. (5)
+  =============================================================================
+
+  In one sentence: the prover shows the secret s is short by sending a
+  random projection of it (z = Pi*s + y), hidden behind a Gaussian mask y,
+  and turns "z was computed correctly" into 256 constant-term equations
+  for the next module (zk-agg').
+
+  The story, in five steps:
+    1. Pick a mask y: 256 Gaussian integers (not uniform, so that z can
+       be short and still hide s).
+    2. Seal y in a commitment c_y (the same "envelope" as zk-agg').
+    3. Random numbers: the projection matrix Pi (entries -1, 0, 1), taken
+       from the hash AFTER c_y.
+    4. Send z = Pi*s + y. If z could leak s, throw it away and restart from
+       step 1 (rejection sampling). The verifier checks that z is short.
+    5. Write the new equations: for each of the 256 coordinates,
+       "<row l of Pi, s> + y_l = z_l", which only says something about the
+       constant term (it is an equation between integers).
+
+  How it fits with the other modules:
+    zk-norm  ->  zk-agg'  ->  ...  ->  LaBRADOR
+    zk-norm ADDS 256 constant-term equations (F');
+    zk-agg' then CONSUMES all constant-term equations.
+
+  Same interface as zkagg.h (and as ldr_prove / ldr_reduce):
+    zkn_prove (pi, ost, owt, ist, iwt, pp)   prover: proof + new statement
+                                                     + new witness
+    zkn_reduce(ost, ist, pi, pp)             verifier: new statement from
+                                                     the proof alone
+  Shared helpers from zk_common.h: zk_statement_extend, zk_witness_extend,
+  zk_hcom_params_gen, zk_hcom_commit, zk_hcom_addcheck, zk_check_outputs.
+  Transcript rule: every message goes into ost->h (update_hash_polz) before
+  any challenge that comes after it.
+*/
 
 #include <stddef.h>
 #include <stdint.h>
-#include "aesctr.h"
-#include "comkey.h"
 #include "data.h"
-#include "poly.h"
-#include "polx.h"
 #include "polz.h"
+#include "proofsystem.h"
+#include "zk_common.h"
 
-#define ZKNORM_LAMBDA   128                 // lam1 = lam2
-#define ZKNORM_DIM      (2 * ZKNORM_LAMBDA) // dim of y_i, z_i (= JL projection)
-#define ZKNORM_NPOL     (ZKNORM_DIM / N)    // number of polz per y_i, z_i
+#define ZKN_PROJ      256          // 2*lambda_1: size of the projection (as in LaBRADOR's JL)
+#define ZKN_NPOL      (ZKN_PROJ/N) // polynomials needed to hold 256 integers (1 for N = 256)
+#define ZKN_GAMMA     16           // sigma >= 16 * ||Pi*s||: gives M ~ 2.4 or less
+#define ZKN_TAILBND   14           // |y_l| < 14 * sigma with overwhelming probability
+#define ZKN_TAILBITS  6            // so y fits in logsd + 6 binary digits (14*1.55 < 2^5, +1 sign)
+#define ZKN_MAXTRIES  1000         // give up after this many rejections (never happens)
 
-typedef struct _zknorm_params {
-  size_t r;           // i in [r]
-  size_t t;           // j in [t]
-  size_t ns;          // s_i  is a vector of ns polys   (n*d  = ns*N)
-  size_t nt;          // t_ij is a vector of nt polys   (kap*d = nt*N)
-  size_t nr;          // r <- U_eta^{n_r} has nr polys  (n_r = nr*N, eta = 1)
-  size_t kappa;       // rank of the commitment c_y (number of polys)
+/*
+  Parameters. Both sides compute them from the input statement with
+  zkn_params_gen, so they always agree.
+*/
+typedef struct {
+  size_t nn_in;          // length of the input secret (all vectors, in polys)
+  unsigned int logsd;    // sigma = 1.55 * 2^logsd   (the Gaussian sampler's form)
+  long double sd;        // sigma
+  long double capm;      // M = repetition rate of the rejection sampling
+  size_t ybits;          // binary digits per coefficient of y  (= logsd + 6)
+  size_t ylen;           // digit polynomials of y              (= ybits * ZKN_NPOL)
+  zk_hcom_params hp;     // the commitment c_y to (digits of y || r)
+} zkn_params[1];
 
-  unsigned int logsd1;    // sigma1 = 1.55 * 2^logsd1
-  unsigned int logsd2;    // sigma2 = 1.55 * 2^logsd2
-  long double sd1, sd2;   // standard deviations sigma1, sigma2
-  long double capm1;      // repetition rate rho for Rej(z1, ...)
-  long double capm2;      // repetition rate rho for Rej(z2, ...)
-} zknorm_params[1];
+/* What the prover sends: c_y, then z. */
+typedef struct {
+  polz *c;               // c_y: hp->kappa polynomials                [box: --- c_y --->]
+  int32_t z[ZKN_PROJ];   // z = Pi*s + y: 256 integers                [box: --- z --->]
+} zkn_proof[1];
 
-// Randomness context (python: ctx). seed/nonce for the samplers, state for
-// the rejection sampling.
-typedef struct _zknorm_ctx {
-  __attribute__((aligned(16))) uint8_t seed[16];
-  uint64_t nonce;
-  aes128ctr_ctx state;
-} zknorm_ctx[1];
+/* Picks sigma from the norm bounds of ist. Returns 0 on success. */
+int  zkn_params_gen(zkn_params pp, const statement ist);
 
-// Witness w = (s, t):  s_i = s + i*ns,  t_ij = t + (i*pp->t + j)*nt
-typedef struct _zknorm_witness {
-  poly *s;            // r*ns polys
-  poly *t;            // r*t*nt polys
-} zknorm_witness[1];
+void zkn_proof_init(zkn_proof pi, const zkn_params pp);
+void zkn_proof_free(zkn_proof pi);
 
-// Prover secret state between the two rounds.
-typedef struct _zknorm_prover_state {
-  polz y1[ZKNORM_NPOL];
-  polz y2[ZKNORM_NPOL];
-  poly *rr;           // nr polys, ternary
-} zknorm_prover_state[1];
+/*
+  Prover. Fills pi, and builds ost (new statement) and owt (new witness =
+  old secret + digits of y + r). Returns the number of rejections
+  (restarts) it needed; 0 most of the time.
+*/
+size_t zkn_prove(zkn_proof pi, statement ost, witness owt,
+                 const statement ist, const witness iwt, const zkn_params pp);
 
-// Verifier challenge: Bin_1 matrices as pairs of bit matrices (jl_sample_mat).
-// pi  = (Pi_1 | ... | Pi_r),            256 x (r*ns*N)
-// pip = (Pi'_11 | ... | Pi'_rt),         256 x (r*t*nt*N)
-typedef struct _zknorm_challenge {
-  uint8_t *pi1, *pi2;
-  uint8_t *pip1, *pip2;
-} zknorm_challenge[1];
-
-// Messages sent by the prover.
-typedef struct _zknorm_proof {
-  polz *cy;                  // kappa polz, first message
-  polz z1[ZKNORM_NPOL];      // second message
-  polz z2[ZKNORM_NPOL];
-} zknorm_proof[1];
-
-void zknorm_params_init(zknorm_params pp, size_t r, size_t t, size_t ns,
-                        size_t nt, size_t nr, size_t kappa, unsigned int logsd1,
-                        unsigned int logsd2, long double capm1,
-                        long double capm2);
-
-void zknorm_ctx_init(zknorm_ctx ctx, const uint8_t seed[16]); // NULL: random
-
-void zknorm_witness_init(zknorm_witness wt, const zknorm_params pp);
-void zknorm_witness_free(zknorm_witness wt);
-// toy witness: coefficients uniform in [-bound, bound]
-void zknorm_witness_sample(zknorm_witness wt, const zknorm_params pp,
-                           zknorm_ctx ctx, int64_t bound);
-
-void zknorm_proof_init(zknorm_proof pi, const zknorm_params pp);
-void zknorm_proof_free(zknorm_proof pi);
-void zknorm_prover_state_init(zknorm_prover_state st, const zknorm_params pp);
-void zknorm_prover_state_free(zknorm_prover_state st);
-void zknorm_challenge_free(zknorm_challenge ch);
-
-// P: y1, y2, r, c_y = commit(y1 || y2 || r)           (P -> V : pi->cy)
-void zknorm_prover_commit(zknorm_prover_state st, zknorm_proof pi,
-                          zknorm_ctx ctx, const zknorm_params pp);
-// V: samples Pi_i, Pi'_ij                              (V -> P : ch)
-void zknorm_verifier_challenge(zknorm_challenge ch, const zknorm_params pp);
-// P: z1, z2 and rejection sampling; returns 1 on abort (P -> V : pi->z1, z2)
-int zknorm_prover_response(zknorm_proof pi, const zknorm_prover_state st,
-                           const zknorm_witness wt, const zknorm_challenge ch,
-                           zknorm_ctx ctx, const zknorm_params pp);
-// V: ||z_i||_2 < sigma_i*sqrt(4 lam_i); returns 1 if accepted
-int zknorm_verifier_check(const zknorm_proof pi, const zknorm_params pp);
-
-// whole interaction, the prover restarts on abort; returns 1 if accepted.
-// *naborts (if not NULL) receives the number of aborts.
-int zknorm_run(const zknorm_witness wt, const zknorm_params pp,
-               zknorm_ctx ctx, size_t *naborts);
+/*
+  Verifier. Returns 0 = accept (ost is filled), 1 = reject (ost is not
+  allocated, nothing to free).
+*/
+int zkn_reduce(statement ost, const statement ist, const zkn_proof pi,
+               const zkn_params pp);
 
 #endif
