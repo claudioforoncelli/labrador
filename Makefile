@@ -43,6 +43,7 @@ all: \
 	test_gaussian \
 	test_rejection \
 	test_lnp \
+	test_zknorm \
 	test_falcon \
 	aggsig
 
@@ -124,6 +125,9 @@ test_rejection: test_rejection.c data.c data.h poly.c poly.h ntt.c aesctr.c aesc
 test_lnp: test_lnp.c lnp.c lnp.h gaussian.c gaussian.h rejection.c rejection.h labradoodle.c labradoodle.h test_proofsystem_setup.c test_proofsystem_setup.h test_constraints_setup.c test_constraints_setup.h proofsystem.c proofsystem.h constraints.c constraints.h comkey.c comkey.h jlproj.c jlproj.h data.c data.h polx.c polx.h poly.c poly.h polz.c polz.h aesctr.c aesctr.h randombytes.c randombytes.h gaussian.c gaussian.h labrador_core.h labrador_core.c ntt.c timing.c timing.h
 	$(CC) $(CFLAGS) test_lnp.c lnp.c gaussian.c rejection.c labradoodle.c test_proofsystem_setup.c test_constraints_setup.c proofsystem.c constraints.c comkey.c data.c polx.c poly.c polz.c aesctr.c randombytes.c fips202.c ntt.c jlproj.c labrador_core.c timing.c -o $@ -lm
 
+test_zknorm: test_zknorm.c zknorm.c zknorm.h proofsystem.c proofsystem.h constraints.c constraints.h comkey.c comkey.h jlproj.c jlproj.h data.c data.h polx.c polx.h poly.c poly.h polz.c polz.h aesctr.c aesctr.h randombytes.c randombytes.h fips202.c fips202.h ntt.c gaussian.c gaussian.h rejection.c rejection.h
+	$(CC) $(CFLAGS) test_zknorm.c zknorm.c proofsystem.c constraints.c comkey.c data.c polx.c poly.c polz.c aesctr.c randombytes.c fips202.c ntt.c jlproj.c gaussian.c rejection.c -o $@ -lm
+
 libdogs.so: $(SOURCES) $(HEADERS)
 	$(CC) -shared -fPIC -fvisibility=hidden $(CFLAGS) -o $@ $(SOURCES)
 
@@ -153,6 +157,7 @@ clean:
 	-$(RM) -rf test_gaussian
 	-$(RM) -rf test_rejection
 	-$(RM) -rf test_lnp
+	-$(RM) -rf test_zknorm
 
 loc:
 	wc -l $(SOURCES) $(HEADERS) data256.py Makefile test_*.c
