@@ -30,6 +30,7 @@ all: \
   test_jlproj_bin1 \
   test_constraints \
 	test_proofsystem \
+	test_zkagg \
 	test_labrador \
 	test_labrador_tail \
 	test_labradoodle \
@@ -139,6 +140,7 @@ clean:
 	-$(RM) -rf test_jlproj_bin1
 	-$(RM) -rf test_constraints
 	-$(RM) -rf test_proofsystem
+	-$(RM) -rf test_zkagg
 	-$(RM) -rf test_labrador
 	-$(RM) -rf test_labrador_tail
 	-$(RM) -rf test_labradoodle
@@ -156,3 +158,15 @@ clean:
 
 loc:
 	wc -l $(SOURCES) $(HEADERS) data256.py Makefile test_*.c
+
+# zk-agg' tests. test_zkagg.c includes zkagg.c itself (white-box tests), so
+# zkagg.c is a prerequisite but is not compiled separately. "?=" defines
+# ZK_LIBSRC only if it isn't defined yet: once merged with the zknorm branch,
+# its identical ZK_LIBSRC (defined earlier in the file) is the one used.
+ZK_LIBSRC ?= labrador_core.c labrador.c timing.c test_proofsystem_setup.c \
+  test_constraints_setup.c proofsystem.c constraints.c comkey.c data.c polx.c \
+  poly.c polz.c aesctr.c randombytes.c fips202.c ntt.c jlproj.c gaussian.c \
+  rejection.c
+
+test_zkagg: test_zkagg.c zkagg.c zkagg.h zk_common.c zk_common.h $(ZK_LIBSRC)
+	$(CC) $(CFLAGS) test_zkagg.c zk_common.c $(ZK_LIBSRC) -o $@ -lm

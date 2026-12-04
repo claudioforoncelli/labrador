@@ -172,7 +172,11 @@ static void zka_combine(sparsecnst zqagg[LIFTS], const statement ist,
   // of equation (sigma^-1) that takes polynomial random numbers instead.
   nchalz = ist->zqcnst->sparse_nchal + ist->zqcnst->int_nchal;
   nchalx = ist->zqcnst->sigmam1_nchal;
-  chalz = _aligned_alloc(64, (nchalz + 1) * sizeof(int64_t));
+  // Room for nchalz numbers, rounded UP to a multiple of 8 (= 64 bytes):
+  // aligned_alloc wants the size to be a multiple of the alignment (strict C11,
+  // macOS, AddressSanitizer), as in ldr_aggregate_zq. Always >= nchalz + 1,
+  // so never 0 bytes.
+  chalz = _aligned_alloc(64, (nchalz + 8 - nchalz % 8) * sizeof(int64_t));
   if(nchalx > 0) polxvec_init(chalx, nchalx, 1);
 
   for(k=0;k<LIFTS;k++){
@@ -294,7 +298,14 @@ void zka_prove(zka_proof pi, statement ost, witness owt,
   // ---- Step 1. Pick masks ----                                     [box line 1]
   // g_k: constant term 0 (so the check still works), the other 255
   // coefficients random mod q (so they hide).  Toy: g_1 = [0, 7, 11, 4].
-  polzvec_uniform(g, LIFTS, seed, 0);
+  // One call per mask, with nonces 0..LIFTS-1. Don't ask for all 4 at once:
+  // polzvec_uniform(g, 4, ...) parses its random bytes in place, and from the
+  // 2nd polynomial of each chunk of 4 on, its own output overwrites bytes it
+  // hasn't read yet, so ~200 of the masks' coefficients come out biased
+  // (test_zkagg: "mask coefficients uniform mod q"). With len = 1 it uses a
+  // separate buffer, which is fine.
+  for(k=0;k<LIFTS;k++)
+    polzvec_uniform(&g[k], 1, seed, k);
   for(k=0;k<LIFTS;k++){
     for(i=0;i<L;i++){
       g[k]->limbs[i]->c[0] = 0;          // coefficient 0 = 0 (a polz stores each
@@ -310,7 +321,10 @@ void zka_prove(zka_proof pi, statement ost, witness owt,
   for(k=0;k<LIFTS;k++){
     polzvec_bindec(&w[k*LOGQ], &g[k], 1, 1, LOGQ);   // g_k -> LOGQ digit polys
   }
-  zk_hcom_commit(pi->c, w, pp->hp, seed, 1);         // fills r, computes c_g
+  zk_hcom_commit(pi->c, w, pp->hp, seed, LIFTS);     // fills r, computes c_g. Nonce
+                                                     // LIFTS: 0..LIFTS-1 were the masks,
+                                                     // and the same nonce would mean the
+                                                     // same random bytes
 
   pos = zka_extend(ost, ist, pp);                    // new statement (ost->h = ist->h)
   update_hash_polz(ost->h, pi->c, pp->hp->kappa);    // "--- c_g --->": c_g into the hash,
