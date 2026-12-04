@@ -216,6 +216,26 @@ static void zkn_projection_eq(sparsecnst cnst, const uint8_t *jlmat1,
 }
 
 /* ========================================================================
+   Line 5 (right): the verifier's norm check (prover AND verifier)
+   ======================================================================== */
+/*
+  1 if ||z||^2 < 2 * ZKN_PROJ * sigma^2, i.e. ||z|| < sigma * sqrt(4 lambda1).
+  The sum is computed in 128 bits: z comes from the proof, so a cheater can
+  pick |z_l| close to 2^31; four such squares already overflow 64 bits and
+  would wrap around to a small (or negative) number that passes the check.
+  The prover calls the same function, so it never sends a z the verifier
+  would refuse.
+*/
+static int zkn_z_is_short(const int32_t z[ZKN_PROJ], const zkn_params pp){
+  size_t l;
+  __int128 znsq = 0;
+
+  for(l=0;l<ZKN_PROJ;l++)
+    znsq += (__int128) z[l] * z[l];
+  return (long double) znsq < 2.0L * ZKN_PROJ * pp->sd * pp->sd;
+}
+
+/* ========================================================================
    Lines 2-3 (right) and 6: write the new statement (prover AND verifier)
    ======================================================================== */
 /*
@@ -269,7 +289,7 @@ size_t zkn_prove(zkn_proof pi, statement ost, witness owt,
                  const statement ist, const witness iwt, const zkn_params pp){
   size_t l, tries, aborts;
   uint64_t nonce;
-  int64_t zv, vv, znsq, ymax;
+  int64_t zv, vv, ymax;
   uint8_t seed[16], h[16];
   uint8_t *jlmat1, *jlmat2;
   int32_t y[ZKN_PROJ], v[ZKN_PROJ];
@@ -312,12 +332,11 @@ size_t zkn_prove(zkn_proof pi, statement ost, witness owt,
 
     // ---- Step 4. z = Pi*s + y, keep it or restart ----     [box lines 3 left, 5]
     // Toy: z = (7, -5).
-    zv = vv = znsq = 0;
+    zv = vv = 0;
     for(l=0;l<ZKN_PROJ;l++){
       pi->z[l] = v[l] + y[l];
       zv += (int64_t) pi->z[l] * v[l];            // <z, z - y>
       vv += (int64_t) v[l] * v[l];                // <z - y, z - y>
-      znsq += (int64_t) pi->z[l] * pi->z[l];        // ||z||^2
     }
     // Rej(z, z - y, sigma, M): 1 = throw z away and start again.
     if(is_rejected_std0(&rng, zv, vv, pp->sd * pp->sd, pp->capm)){
@@ -326,14 +345,18 @@ size_t zkn_prove(zkn_proof pi, statement ost, witness owt,
     }
     // The verifier's check (line 5 right); an honest z passes it with
     // overwhelming probability, but never send a z that would fail.
-    if((long double) znsq >= 2.0L * ZKN_PROJ * pp->sd * pp->sd){
+    if(!zkn_z_is_short(pi->z, pp)){
       aborts++;
       continue;
     }
     break;
   }
-  if(tries == ZKN_MAXTRIES)
+  if(tries == ZKN_MAXTRIES){
+    // Never send the last z: it was rejected, so it may leak the secret.
     fprintf(stderr, "zkn_prove: no accepted z after %d tries\n", ZKN_MAXTRIES);
+    witness_free(owt);
+    return SIZE_MAX;                  // failure: ost and owt are not allocated
+  }
 
   // ---- Step 5. Write the new statement ----                    [box line 6]
   // Same function as the verifier; it redoes the hashing of c_y, Pi and z.
@@ -352,16 +375,9 @@ size_t zkn_prove(zkn_proof pi, statement ost, witness owt,
 */
 int zkn_reduce(statement ost, const statement ist, const zkn_proof pi,
                const zkn_params pp){
-  size_t l;
-  int64_t znsq;
-
   // ---- Line 5, the check: is z short? ----   [box line 5: "||z_i||_2 < sigma_i sqrt(4 lambda_i)"]
   // 4 * lambda1 = 2 * 256.  Toy: 74 < 100.
-  znsq = 0;
-  for(l=0;l<ZKN_PROJ;l++){
-    znsq += (int64_t) pi->z[l] * pi->z[l];
-  }
-  if((long double) znsq >= 2.0L * ZKN_PROJ * pp->sd * pp->sd)
+  if(!zkn_z_is_short(pi->z, pp))
     return 1;                                   // reject (ost not allocated)
 
   // Line 6: write the same new statement as the prover.

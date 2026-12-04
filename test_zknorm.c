@@ -240,6 +240,12 @@ static void test_verifier_check(void)
   pi->z[0] = (int32_t)ceill(pp->sd * sqrtl(2 * ZKN_PROJ));
   CHECK("refuses ||z|| >= sigma*sqrt(4 lambda)", zkn_reduce(ost, ist, pi, pp) == 1);
 
+  // overflow: four coordinates at 2^31 - 1. Their squares add up to ~2^64,
+  // which wraps around in 64-bit arithmetic; the check must still refuse.
+  memset(pi->z, 0, sizeof(pi->z));
+  for (i = 0; i < 4; i++) pi->z[i] = INT32_MAX;
+  CHECK("refuses z whose squares overflow 64 bits", zkn_reduce(ost, ist, pi, pp) == 1);
+
   zkn_proof_free(pi);
   statement_free(ist);
   witness_free(iwt);

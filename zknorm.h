@@ -83,7 +83,9 @@ void zkn_proof_free(zkn_proof pi);
 /*
   Prover. Fills pi, and builds ost (new statement) and owt (new witness =
   old secret + digits of y + r). Returns the number of rejections
-  (restarts) it needed; 0 most of the time.
+  (restarts) it needed; 0 most of the time. Returns SIZE_MAX if no z was
+  accepted after ZKN_MAXTRIES tries (never happens in practice); then
+  nothing is sent and ost, owt are not allocated.
 */
 size_t zkn_prove(zkn_proof pi, statement ost, witness owt,
                  const statement ist, const witness iwt, const zkn_params pp);
