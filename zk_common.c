@@ -140,9 +140,14 @@ int zk_hcom_params_gen(zk_hcom_params hp, size_t msglen, uint64_t msgnormsq){
     // Norm of w: the message's bound + N per padding polynomial,
     // since every padding coefficient is -1, 0 or 1.
     hp->normsq = msgnormsq + (uint64_t) N * hp->rlen;
-    // Binding: two openings of c differ by a vector of norm <= 2*||w||;
-    // that must still be a hard Module-SIS instance.
-    if(sis_secure(kappa, 2*sqrt((double) hp->normsq))){
+    // Binding: two openings of c differ by a vector of norm <= 2*||w||,
+    // and that must still be a hard Module-SIS instance. ||w|| here is the
+    // bound a cheating prover is HELD to, not the honest one: w gets an
+    // approximate norm check (L2APPROX), and LaBRADOR's JL test only
+    // guarantees ||w|| <= JL_L2_SLACK * sqrt(normsq) (about 3.35x). For
+    // zk-agg' that is 2 * 3.35 * 213 = 1431 (2^10.5), far below the limit
+    // for kappa = 1 (about 2^15.9), so kappa stays 1.
+    if(sis_secure(kappa, 2*JL_L2_SLACK*sqrt((double) hp->normsq))){
       hp->kappa = kappa;
       return 0;
     }

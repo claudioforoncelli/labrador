@@ -145,7 +145,9 @@ poly *zk_witness_extend(witness owt, const witness iwt, size_t len);
   ---------------------------------------------------------------------------
   A commitment is a sealed envelope: c = A * w, with A a public random
   matrix (the global comkey).
-    - BINDING: opening c in two ways would solve Module-SIS (Definition 1).
+    - BINDING: opening c in two ways would solve Module-SIS (Definition 1),
+      for every w within the norm a cheating prover can get away with
+      (the approximate norm check allows JL_L2_SLACK times the bound).
     - HIDING: only if w contains enough random padding r. Lemma 32: with r
       made of n_r polynomials with coefficients in {-1,0,1},
           n_r > (kappa * log q + 2*lambda/N) / log2(3)

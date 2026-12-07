@@ -29,13 +29,21 @@
     6. empty F': still works (4 equations "g_k = b_k" + commitment)
     7. soundness: a false F' equation of each kind -> verifier rejects
     8. tampered proof:
-         - ct(b_k) changed            -> rejected right away (box line 4)
+         - ct(b_k) changed, for EACH k -> rejected right away (box line 4)
          - another coefficient of b_k  -> accepted, but the new statement
                                           is false (caught later by f''_k)
          - c changed                   -> accepted, but different hash and
                                           the new statement is false
+         - the proof replayed for ANOTHER true statement, by someone who
+           knows its secret and reuses the committed w -> accepted, but
+           f''_k is false (the hash ties psi, hence b, to the statement)
     9. fresh masks: two proofs of the same statement give different b and c
    10. zero knowledge: the masks' coefficients look uniform mod q
+       (fraction below q/4, and a chi-square test on 16 bins). We test g,
+       not b: b_k = lift_k + g_k is uniform IF g_k is (test 4 checks the +
+       exactly), but on these random statements the lifts already look
+       uniform, so b passes even with biased masks (checked: the old biased
+       polzvec_uniform call gives chi-square 1923 on g and 13.7 on b).
    11. chaining: the zk-agg' output is accepted by plain LaBRADOR
 */
 
@@ -59,6 +67,32 @@ static int nfails = 0;
 static int64_t polz_coeff(const polz p, size_t i){
   return (int64_t)p->limbs[0]->c[i] + ((int64_t)p->limbs[1]->c[i] << 14)
        + ((int64_t)p->limbs[2]->c[i] << 28);
+}
+
+/* Chi-square test of uniformity mod q: centered values x in (-q/2, q/2]
+   are put into NBINS equal bins. */
+#define NBINS 16
+// chi-square with NBINS-1 = 15 degrees of freedom exceeds 57 with
+// probability ~1e-6 (Wilson-Hilferty), so a correct sampler ~never fails
+#define CHI2_MAX 57.0
+
+static void hist_add(size_t hist[NBINS], int64_t x){
+  int64_t q = ((int64_t)1 << LOGQ) - QOFF;
+  size_t bin = (size_t)(((__int128)(x + q/2) * NBINS) / q);
+  hist[bin < NBINS ? bin : NBINS-1]++;
+}
+
+static double chi2(const size_t hist[NBINS]){
+  size_t i, tot = 0;
+  double e, d, x = 0;
+
+  for(i=0;i<NBINS;i++) tot += hist[i];
+  e = (double) tot / NBINS;
+  for(i=0;i<NBINS;i++){
+    d = hist[i] - e;
+    x += d*d / e;
+  }
+  return x;
 }
 
 /* p += v * X^k (to tamper with a proof). */
@@ -174,11 +208,12 @@ static int masks_ok(const witness owt, const zka_params pp){
 
 /* 4b. Recompute lift_k exactly as zka_prove does, and check that
    b_k - lift_k is the mask g_k rebuilt from the committed digits.
-   If cnt != NULL, also count the mask coefficients with |x| < q/4. */
+   If cnt != NULL, also count the mask coefficients with |x| < q/4, and put
+   the non-constant coefficients of g_k into the histogram hg. */
 static int mask_is_committed(const statement ist, const polxvec sxl,
                              const polxvec *sxq, const zka_proof pi,
                              const witness owt, const zka_params pp,
-                             size_t cnt[2]){
+                             size_t cnt[2], size_t hg[NBINS]){
   sparsecnst zqagg[LIFTS];
   uint8_t h[16];
   polxvec liftx, bx;
@@ -210,6 +245,7 @@ static int mask_is_committed(const statement ist, const polxvec sxl,
       if(cnt && i > 0){
         cnt[0]++;
         if(llabs(x) < (1LL << (LOGQ-2))) cnt[1]++;
+        hist_add(hg, x);
       }
     }
     sparsecnst_free(zqagg[k]);
@@ -307,18 +343,26 @@ static void test_complete(size_t r, size_t len, size_t ncnst, int intpoly,
   // 4. the masks
   CHECK("masks: digits 0/1, padding ternary, ct(g_k) = 0", masks_ok(owt, pp));
   CHECK("b_k - lift_k = the committed mask g_k",
-        mask_is_committed(ist, sxl, sxq, pi, owt, pp, NULL));
+        mask_is_committed(ist, sxl, sxq, pi, owt, pp, NULL, NULL));
 
   // 11. chaining into LaBRADOR
   if(chain)
     CHECK("LaBRADOR accepts the zk-agg' output", labrador_accepts(ostp, ostv, owt));
   statement_free(ostv);
 
-  // 8a. constant term of b_1 changed -> rejected (box line 4)
-  memcpy(b0, pi->b[0], sizeof(polz));
-  polz_add_monomial(&pi->b[0], 0, 1);
-  CHECK("changed ct(b_1): rejected", zka_reduce(ostv, ist, pi, pp) == 1);
-  memcpy(pi->b[0], b0, sizeof(polz));
+  // 8a. constant term of b_k changed -> rejected (box line 4). Every k on
+  // its own: a verifier that only looked at b_1 would pass the other three.
+  {
+    int all = 1;
+    size_t k;
+    for(k=0;k<LIFTS;k++){
+      memcpy(b0, pi->b[k], sizeof(polz));
+      polz_add_monomial(&pi->b[k], 0, 1);
+      if(zka_reduce(ostv, ist, pi, pp) != 1){ all = 0; statement_free(ostv); }
+      memcpy(pi->b[k], b0, sizeof(polz));
+    }
+    CHECK("changed ct(b_k), each k = 1..4 on its own: rejected", all);
+  }
 
   // 8b. another coefficient of b_1 changed -> accepted, statement false
   polz_add_monomial(&pi->b[0], 5, 1);
@@ -343,6 +387,36 @@ static void test_complete(size_t r, size_t len, size_t ncnst, int intpoly,
     statement_free(ostv);
   }
   memcpy(pi->c[0], c0, sizeof(polz));
+
+  // 8d. replay: the same proof for ANOTHER true statement ist2 of the same
+  // shape, by someone who knows its secret iwt2 and reuses the committed w.
+  // The new witness (iwt2 || w) satisfies F of ist2 and A*w = c, so the only
+  // thing that can fail is f''_k: the psi's come from ist2's hash, and
+  // b_k = lift_k(ist) + g_k doesn't fit ist2's mixes.
+  {
+    statement ist2, ostr;
+    witness iwt2, owtr;
+    polxvec sxl2, *sxq2;
+    size_t nn2;
+    poly *wr;
+
+    make_input(ist2, iwt2, sxl2, &sxq2, &nn2, r, len, ncnst, intpoly);
+    if(nn2 != nn || zka_reduce(ostr, ist2, pi, pp)){
+      CHECK("replayed for another statement: accepted (ct(b_k) is still 0)", 0);
+    } else {
+      wr = zk_witness_extend(owtr, iwt2, pp->hp->wlen);
+      polyvec_copy(wr, owt->s[owt->r - 1], 1, 1, pp->hp->wlen);
+      printf("  (expected error below)\n");
+      CHECK("replayed for another statement: other hash, f''_k false",
+            memcmp(ostr->h, ostp->h, 16) != 0 && !verify(ostr, owtr));
+      witness_free(owtr);
+      statement_free(ostr);
+    }
+    free(sxq2);                 // not free_input: the global comkey stays
+    polxvec_free(sxl2);
+    statement_free(ist2);
+    witness_free(iwt2);
+  }
 
   // 9. fresh masks: a second proof of the same statement is different
   zka_proof_init(pi2, pp);
@@ -442,7 +516,7 @@ static void test_mask_distribution(void)
   statement ist, ostp, ostv;
   witness iwt, owt;
   polxvec sxl, *sxq;
-  size_t nn, k, cnt[2] = {0, 0};
+  size_t nn, k, cnt[2] = {0, 0}, hg[NBINS] = {0};
   zka_params pp;
   zka_proof pi;
   double frac;
@@ -453,7 +527,7 @@ static void test_mask_distribution(void)
   zka_proof_init(pi, pp);
   for(k=0;k<10;k++){
     zka_prove(pi, ostp, owt, ist, iwt, pp);
-    ok &= mask_is_committed(ist, sxl, sxq, pi, owt, pp, cnt);
+    ok &= mask_is_committed(ist, sxl, sxq, pi, owt, pp, cnt, hg);
     if(!zka_reduce(ostv, ist, pi, pp)) statement_free(ostv);
     else ok = 0;
     statement_free(ostp);
@@ -463,6 +537,8 @@ static void test_mask_distribution(void)
   CHECK("mask coefficients uniform mod q", ok && fabs(frac - 0.5) < 0.03,
         "(fraction below q/4: %.3f, expected 0.5, %zu coefficients)",
         frac, cnt[0]);
+  CHECK("masks g_k: chi-square, 16 bins", ok && chi2(hg) < CHI2_MAX,
+        "(%.1f, must be < %.0f)", chi2(hg), CHI2_MAX);
   zka_proof_free(pi);
   free_input(ist, iwt, sxl, sxq);
 }

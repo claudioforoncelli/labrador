@@ -160,7 +160,20 @@ void zka_proof_free(zka_proof pi){
   i.e. "sum_j psi_kj q'_j(X) = sum_j psi_kj (right side j)", where only the
   constant term must hold. (Toy: mix_1 with psi_1 = (5, 3).)
   Each zqagg[k] gets room for a 2nd linear piece: the mask, added at line 5.
+
+  Soundness of the mix. If F' is false with errors e_j, then
+  ct(lift_k) = sum_j psi_kj e_j. The mask g_k was committed before the psi's
+  existed, so a cheater needs this sum to hit the fixed value -ct(g_k).
+  sample_chalz gives psi's of 32 bits, not uniform mod q. q is prime, so
+  psi -> psi * e_j mod q is one-to-one, and the chance is at most
+  2^-32 per mix (LOGQ = 36, 38; for LOGQ = 32, q < 2^32 and some residues get
+  two psi's, so 2^-31). LIFTS = 4 independent mixes: 2^-128 (2^-124).
+  LIFTS is LaBRADOR's own macro, ceil(128 / LOGQ) (data.h), so it counts as
+  if psi were uniform mod q; it equals 4 = 128 / 32 for every modulus the
+  library ships (LOGQ = 32, 36, 38), so the bound above holds. The assert
+  below stops the build if another modulus breaks it.
 */
+_Static_assert(LIFTS * 32 >= 128, "zk-agg': LIFTS mixes of 32-bit psi's must give 2^-128");
 static void zka_combine(sparsecnst zqagg[LIFTS], const statement ist,
                         const zka_params pp, uint8_t h[16]){
   size_t k, nchalz, nchalx;
