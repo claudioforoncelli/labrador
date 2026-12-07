@@ -235,6 +235,29 @@ static int zkn_z_is_short(const int32_t z[ZKN_PROJ], const zkn_params pp){
   return (long double) znsq < 2.0L * ZKN_PROJ * pp->sd * pp->sd;
 }
 
+/* Rej(z, v, sigma, M) of Fig. 8 (Lyubashevsky's rejection sampling), with
+   v = z - y = Pi*s: keep z with probability min(1, exp(E) / M),
+       E = (-2 <z, v> + ||v||^2) / (2 sigma^2).
+   The sign matters: a z that points along v carries information about s,
+   so it must be kept LESS often (E < 0). Sums in 128 bits; returns -1 if
+   they don't fit the 64-bit sampler (2^61: it computes -2 zv + vv).
+   Exported so that test_zknorm can check the sign directly: at our sigma
+   (~63 ||Pi*s||) no statistical test on z could see a sign error. */
+int zkn_is_rejected(aes128ctr_ctx *rng, const int32_t z[ZKN_PROJ],
+                    const int32_t v[ZKN_PROJ], const zkn_params pp){
+  size_t l;
+  __int128 zv = 0, vv = 0, lim = (__int128) 1 << 61;
+
+  for(l=0;l<ZKN_PROJ;l++){
+    zv += (__int128) z[l] * v[l];                 // <z, z - y>
+    vv += (__int128) v[l] * v[l];                 // <z - y, z - y>
+  }
+  if(vv >= lim || zv >= lim || zv <= -lim)
+    return -1;
+  return is_rejected_std0(rng, (int64_t) zv, (int64_t) vv,
+                          pp->sd * pp->sd, pp->capm);
+}
+
 /* ========================================================================
    Lines 2-3 (right) and 6: write the new statement (prover AND verifier)
    ======================================================================== */
@@ -289,7 +312,8 @@ size_t zkn_prove(zkn_proof pi, statement ost, witness owt,
                  const statement ist, const witness iwt, const zkn_params pp){
   size_t l, tries, aborts;
   uint64_t nonce;
-  int64_t zv, vv, ymax;
+  int64_t ymax, z64;
+  int rej;
   uint8_t seed[16], h[16];
   uint8_t *jlmat1, *jlmat2;
   int32_t y[ZKN_PROJ], v[ZKN_PROJ];
@@ -332,14 +356,24 @@ size_t zkn_prove(zkn_proof pi, statement ost, witness owt,
 
     // ---- Step 4. z = Pi*s + y, keep it or restart ----     [box lines 3 left, 5]
     // Toy: z = (7, -5).
-    zv = vv = 0;
+    // z is added in 64 bits and the rejection sums in 128 bits, so nothing
+    // wraps around even if Pi*s is far too long; then we stop below.
     for(l=0;l<ZKN_PROJ;l++){
-      pi->z[l] = v[l] + y[l];
-      zv += (int64_t) pi->z[l] * v[l];            // <z, z - y>
-      vv += (int64_t) v[l] * v[l];                // <z - y, z - y>
+      z64 = (int64_t) v[l] + y[l];
+      if(z64 > INT32_MAX || z64 < INT32_MIN) break;
+      pi->z[l] = (int32_t) z64;
     }
     // Rej(z, z - y, sigma, M): 1 = throw z away and start again.
-    if(is_rejected_std0(&rng, zv, vv, pp->sd * pp->sd, pp->capm)){
+    rej = (l < ZKN_PROJ) ? -1 : zkn_is_rejected(&rng, pi->z, v, pp);
+    if(rej < 0){
+      // An honest Pi*s is tiny (|y| < 2^29, ||Pi*s|| < sigma/16), so this
+      // only happens if the prover's OWN secret is far outside its norm
+      // bound. A new Pi won't fix that: stop instead of sending a wrong z.
+      fprintf(stderr, "zkn_prove: Pi*s too long, the secret breaks its norm bound\n");
+      witness_free(owt);
+      return SIZE_MAX;
+    }
+    if(rej){
       aborts++;
       continue;
     }

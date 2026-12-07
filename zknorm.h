@@ -45,6 +45,7 @@
 #include "data.h"
 #include "polz.h"
 #include "proofsystem.h"
+#include "aesctr.h"
 #include "zk_common.h"
 
 #define ZKN_PROJ      256          // 2*lambda_1: size of the projection (as in LaBRADOR's JL)
@@ -84,8 +85,9 @@ void zkn_proof_free(zkn_proof pi);
   Prover. Fills pi, and builds ost (new statement) and owt (new witness =
   old secret + digits of y + r). Returns the number of rejections
   (restarts) it needed; 0 most of the time. Returns SIZE_MAX if no z was
-  accepted after ZKN_MAXTRIES tries (never happens in practice); then
-  nothing is sent and ost, owt are not allocated.
+  accepted after ZKN_MAXTRIES tries (never happens in practice), or if
+  Pi*s is absurdly long (iwt breaks the norm bounds of ist); then nothing
+  is sent and ost, owt are not allocated. Callers must check for SIZE_MAX.
 */
 size_t zkn_prove(zkn_proof pi, statement ost, witness owt,
                  const statement ist, const witness iwt, const zkn_params pp);
@@ -96,5 +98,14 @@ size_t zkn_prove(zkn_proof pi, statement ost, witness owt,
 */
 int zkn_reduce(statement ost, const statement ist, const zkn_proof pi,
                const zkn_params pp);
+
+/*
+  The prover's rejection step, Rej(z, v, sigma, M) with v = Pi*s: returns
+  1 = throw z away, 0 = keep it (probability min(1, exp(E)/M), with
+  E = (-2<z,v> + ||v||^2) / (2 sigma^2)), -1 = sums too large (Pi*s far
+  outside the norm bound). Exported for test_zknorm.
+*/
+int zkn_is_rejected(aes128ctr_ctx *rng, const int32_t z[ZKN_PROJ],
+                    const int32_t v[ZKN_PROJ], const zkn_params pp);
 
 #endif

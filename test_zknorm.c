@@ -14,13 +14,23 @@
     1. Bin_1 challenge: entries in {-1,0,1} with probabilities (1/4,1/2,1/4)
     2. completeness: honest proof accepted, the new witness satisfies the
        prover's AND the verifier's new statement, same hash; right shape
-       (+1 vector, +256 constant-term equations, +1 commitment equation)
-    3. rejection rate: average number of restarts ~ M - 1
+       (+1 vector, +256 constant-term equations, +1 commitment equation);
+       z - Pi*s is exactly the committed y (Pi rebuilt from the transcript,
+       y rebuilt from its digits), digits 0/1, padding ternary
+    3. rejection rate: average number of restarts ~ M - 1;
+       the prover's rejection step keeps z with probability exp(E)/M,
+       E = (-2<z,v> + ||v||^2) / (2 sigma^2), with the right sign
     4. verifier check: accepts z = 0, refuses a long z, strict bound
     5. cheating: one coordinate of z changed (still short) -> accepted, but
        the new statement is false (caught later by zk-agg' / LaBRADOR)
     6. zero knowledge: z looks like D_sigma whatever the witness
-       (random small witness and zero witness give the same variance)
+       (random small and zero witness: mean ~0, variance ~sigma^2,
+       fraction beyond 2 sigma ~4.55%). Why not test directly that z is
+       uncorrelated with Pi*s, the thing rejection sampling is for? Because
+       sigma ~ 63 ||Pi*s|| here: telling "rejection works" from "no
+       rejection at all" needs ~150000 proofs (measured: 3000 proofs give
+       <z,v>/||v||^2 = 0.26 +- 1.18, with 0 expected). So the rejection step
+       is tested white-box instead (test 3 and the y check in test 2).
     7. chaining: zk-norm output is accepted by plain LaBRADOR
 */
 
@@ -38,6 +48,40 @@ static int nfails = 0;
 /* A statement with r vectors of len polys and NO equations, and a witness
    for it: ternary coefficients, or all zero. Only the norm bounds matter
    for zk-norm. */
+/* 2b. White-box: rebuild Pi exactly as zkn_prove does (from ist->h and c_y),
+   compute v = Pi*s, rebuild each y_l from its ybits committed digits
+   (last digit has weight -2^(ybits-1)), and check z_l - v_l = y_l.
+   Also: digits are 0/1 and the padding r is ternary. */
+static int z_minus_v_is_committed_y(const statement ist, const witness iwt,
+                                    const zkn_proof pi, const witness owt,
+                                    const zkn_params pp){
+  const poly *w = owt->s[owt->r - 1];
+  uint8_t h[16], *m1, *m2;
+  int32_t v[ZKN_PROJ];
+  int64_t y;
+  size_t l, j, i;
+  int ok = 1;
+
+  memcpy(h, ist->h, 16);
+  update_hash_polz(h, pi->c, pp->hp->kappa);
+  jl_sample_mat(&m1, &m2, h, pp->nn_in);
+  jl_project(v, iwt->s[0], pp->nn_in, m1, m2);
+  free(m1);
+  for (l = 0; l < ZKN_PROJ; l++) {
+    y = 0;
+    for (j = 0; j < pp->ybits; j++) {
+      int16_t d = w[j * ZKN_NPOL + l / N]->c[l % N];
+      if (d != 0 && d != 1) ok = 0;
+      y += (j < pp->ybits - 1 ? 1 : -1) * ((int64_t)d << j);
+    }
+    if ((int64_t)pi->z[l] - v[l] != y) ok = 0;
+  }
+  for (i = pp->ylen; i < pp->hp->wlen; i++)
+    for (j = 0; j < N; j++)
+      if (w[i]->c[j] < -1 || w[i]->c[j] > 1) ok = 0;
+  return ok;
+}
+
 static void bare_setup(statement st, witness wt, size_t r, size_t len,
                        int zero){
   size_t i;
@@ -126,7 +170,11 @@ static void test_complete(size_t r, size_t len, size_t ncnst, int chain)
 
   // 2. completeness and shape
   zkn_proof_init(pi, pp);
-  zkn_prove(pi, ostp, owt, ist, iwt, pp);
+  if (zkn_prove(pi, ostp, owt, ist, iwt, pp) == SIZE_MAX) {
+    CHECK("prover found an accepted z", 0);
+    zkn_proof_free(pi);
+    goto out;
+  }
   if (zkn_reduce(ostv, ist, pi, pp)) {
     CHECK("honest proof accepted", 0);
     statement_free(ostp); witness_free(owt); zkn_proof_free(pi);
@@ -139,6 +187,8 @@ static void test_complete(size_t r, size_t len, size_t ncnst, int chain)
         ostv->zqcnst->nsparse == ist->zqcnst->nsparse + ZKN_PROJ &&
         ostv->rqcnst->nsparse == ist->rqcnst->nsparse &&
         ostv->rqcnst->ncom == ist->rqcnst->ncom + 1);
+  CHECK("z - Pi*s = committed y, digits 0/1, padding ternary",
+        z_minus_v_is_committed_y(ist, iwt, pi, owt, pp));
 
   // 7. chaining into LaBRADOR
   if (chain) {
@@ -190,21 +240,75 @@ static void test_rejection_rate(void)
   zkn_proof pi;
   size_t k, nruns = 100, tot = 0;
   double avg, expect;
+  int fail = 0;
 
   bare_setup(ist, iwt, 2, 4, 0);
   zkn_params_gen(pp, ist);
   zkn_proof_init(pi, pp);
   for (k = 0; k < nruns; k++) {
-    tot += zkn_prove(pi, ost, owt, ist, iwt, pp);
+    size_t a = zkn_prove(pi, ost, owt, ist, iwt, pp);
+    if (a == SIZE_MAX) { fail = 1; continue; }   // nothing to free
+    tot += a;
     statement_free(ost);
     witness_free(owt);
   }
+  CHECK("every proof found an accepted z", !fail);
   avg = (double)tot / nruns;
   expect = (double)pp->capm - 1;
   CHECK("average restarts ~ M - 1", fabs(avg - expect) < 0.3,
         "(sigma = 1.55*2^%u, M = %.2f: expected ~%.2f, got %.2f)",
         pp->logsd, (double)pp->capm, expect, avg);
   zkn_proof_free(pi);
+  statement_free(ist);
+  witness_free(iwt);
+  comkey_free();
+}
+
+/* 3b. The prover's rejection step zkn_is_rejected(z, v): keep z with
+   probability min(1, exp(E)/M), E = (-2<z,v> + ||v||^2) / (2 sigma^2).
+   The sign matters (a z along v leaks s, so it must be kept LESS often),
+   and no statistical test on real proofs can see a sign error at our sigma
+   (checked: flipping the sign of <z,v> in zkn_prove passes all the other
+   tests). So we feed it chosen vectors: v = (sigma, 0, ..., 0) and z along
+   v, equal to v, against v, zero. 20000 draws per case: the measured rate
+   has sd <= 0.0036, the test allows 0.02. Plus: sums that don't fit -> -1. */
+static void test_rejection_step(void)
+{
+  statement ist;
+  witness iwt;
+  zkn_params pp;
+  aes128ctr_ctx rng;
+  uint8_t seed[16];
+  int32_t z[ZKN_PROJ], v[ZKN_PROJ];
+  const double zmul[4] = {2, 1, -1, 0};   // z_0 = zmul * a
+  const char *name[4] = {"z along v", "z = v", "z against v", "z = 0"};
+  size_t i, k, n = 20000, kept;
+  double a, e, p, rate;
+  int ok = 1;
+
+  bare_setup(ist, iwt, 2, 4, 0);
+  zkn_params_gen(pp, ist);
+  randombytes(seed, 16);
+  aes128ctr_init(&rng, seed, 0);
+  a = (double) llroundl(pp->sd);
+  memset(v, 0, sizeof(v));
+  v[0] = (int32_t) a;
+  for (i = 0; i < 4; i++) {
+    memset(z, 0, sizeof(z));
+    z[0] = (int32_t) (zmul[i] * a);
+    e = (-2 * (double) z[0] * a + a * a) / (2 * (double) (pp->sd * pp->sd));
+    p = fmin(1.0, exp(e) / (double) pp->capm);
+    kept = 0;
+    for (k = 0; k < n; k++)
+      kept += zkn_is_rejected(&rng, z, v, pp) == 0;
+    rate = (double) kept / n;
+    printf("  (%-11s E = %+.2f: kept %.3f, expected %.3f)\n", name[i], e, rate, p);
+    if (fabs(rate - p) > 0.02) ok = 0;
+  }
+  CHECK("rejection step keeps z with probability exp(E)/M (sign of <z,v>)", ok);
+
+  for (i = 0; i < ZKN_PROJ; i++) v[i] = z[i] = 1 << 30;
+  CHECK("rejection step: sums too large -> -1", zkn_is_rejected(&rng, z, v, pp) == -1);
   statement_free(ist);
   witness_free(iwt);
   comkey_free();
@@ -259,27 +363,40 @@ static void test_z_distribution(void)
   witness iwt, owt;
   zkn_params pp;
   zkn_proof pi;
-  size_t k, l, n, w;
-  long double sum, var, ratio;
+  size_t k, l, n, w, tail;
+  long double sum, sum1, var, ratio, mean, frac;
+  int fail;
   const char *label[2] = {"small witness", "zero witness"};
 
   for (w = 0; w < 2; w++) {
     bare_setup(ist, iwt, 2, 4, w == 1);   // same norm bounds -> same sigma
     zkn_params_gen(pp, ist);
     zkn_proof_init(pi, pp);
-    sum = 0;
+    sum = sum1 = 0;
+    tail = 0;
+    fail = 0;
     n = 100;
     for (k = 0; k < n; k++) {
-      zkn_prove(pi, ost, owt, ist, iwt, pp);
-      for (l = 0; l < ZKN_PROJ; l++)
+      if (zkn_prove(pi, ost, owt, ist, iwt, pp) == SIZE_MAX) { fail = 1; continue; }
+      for (l = 0; l < ZKN_PROJ; l++) {
         sum += (long double)pi->z[l] * pi->z[l];
+        sum1 += pi->z[l];
+        tail += fabsl((long double)pi->z[l]) > 2 * pp->sd;
+      }
       statement_free(ost);
       witness_free(owt);
     }
+    // 25600 samples: sd of the mean = sigma/160, of the variance ratio
+    // ~0.009, of the tail fraction ~0.0013; the bounds are ~5 sd.
+    mean = sum1 / (n * ZKN_PROJ) / pp->sd;
     var = sum / (n * ZKN_PROJ);
     ratio = var / (pp->sd * pp->sd);
-    CHECK(label[w], fabsl(ratio - 1) < 0.05,
-          ": var(z)/sigma^2 = %.3Lf (%zu proofs)", ratio, n);
+    frac = (long double)tail / (n * ZKN_PROJ);
+    printf("  %s: mean(z)/sigma = %+.4Lf, var(z)/sigma^2 = %.3Lf, "
+           "beyond 2 sigma = %.4Lf (%zu proofs)\n", label[w], mean, ratio, frac, n);
+    CHECK(label[w], !fail && fabsl(mean) < 0.03 && fabsl(ratio - 1) < 0.05
+                    && fabsl(frac - 0.0455) < 0.007,
+          ": mean ~0, variance ~sigma^2, 4.55%% beyond 2 sigma");
     zkn_proof_free(pi);
     statement_free(ist);
     witness_free(iwt);
@@ -297,6 +414,7 @@ int main(void)
   test_complete(2, 16, 3, 0);
   printf("\nRejection rate ...\n");
   test_rejection_rate();
+  test_rejection_step();
   printf("\nVerifier check ...\n");
   test_verifier_check();
   printf("\nDistribution of z ...\n");
